@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NFC Kontakt Writer</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --txt:#e2e8f0; --mut:#94a3b8; --acc:#38bdf8; --ok:#4ade80; --bad:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--txt); font:16px/1.4 system-ui,sans-serif; max-width:640px; margin-inline:auto; }
+  h1 { font-size:1.3rem; margin:0 0 12px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin-bottom:12px; }
+  button, label.btn { display:block; width:100%; padding:14px; margin:6px 0; border:0; border-radius:10px; background:var(--acc); color:#04121d; font-size:1rem; font-weight:600; text-align:center; cursor:pointer; }
+  button.sec, label.btn.sec { background:#334155; color:var(--txt); }
+  button:disabled { opacity:.4; }
+  input[type=file] { display:none; }
+  textarea { width:100%; min-height:220px; background:#0b1220; color:var(--txt); border:1px solid #334155; border-radius:8px; padding:8px; font:13px/1.35 ui-monospace,monospace; }
+  .row { display:flex; gap:8px; } .row > * { flex:1; }
+  .mut { color:var(--mut); font-size:.85rem; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  select { width:100%; padding:10px; border-radius:8px; background:#0b1220; color:var(--txt); border:1px solid #334155; font-size:1rem; }
+  #log { white-space:pre-wrap; font-size:.9rem; min-height:1.4em; }
+  table { width:100%; border-collapse:collapse; font-size:.9rem; } td { padding:3px 0; }
+</style>
+</head>
+<body>
+<h1>NFC Kontakt Writer</h1>
+
+<div class="card">
+  <strong>1. Kontakt laden</strong>
+  <button id="pick">Aus Kontakten wählen</button>
+  <label class="btn sec" for="vcf">vCard Datei (.vcf) laden</label>
+  <input type="file" id="vcf" accept=".vcf,text/vcard,text/x-vcard">
+  <div class="mut">Der Android Kontaktwähler liefert nur Name, Telefon, E-Mail und Adresse. Für alle Felder (Firma, Geburtstag, Notizen, Webseite) in der Kontakte App den Kontakt als .vcf teilen oder exportieren und hier laden.</div>
+  <div id="listWrap" style="display:none; margin-top:8px">
+    <select id="list"></select>
+  </div>
+</div>
+
+<div class="card">
+  <strong>2. Prüfen und anpassen</strong>
+  <textarea id="vc" spellcheck="false" placeholder="Hier erscheint die vCard"></textarea>
+  <div class="row">
+    <button class="sec" id="noPhoto">Foto entfernen</button>
+    <button class="sec" id="slim">Auf Wesentliches kürzen</button>
+  </div>
+  <table id="sizes"></table>
+</div>
+
+<div class="card">
+  <strong>3. Auf Tag schreiben</strong>
+  <button id="write" disabled>Schreiben (Tag ans Handy halten)</button>
+  <button class="sec" id="read">Tag auslesen (Test)</button>
+  <div id="log" class="mut"></div>
+</div>
+
+<div class="mut">Benötigt Chrome auf Android und HTTPS (z. B. deine eigene Website). NFC muss am Handy aktiv sein. iPhones werden nicht unterstützt.</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = (m, c='') => { $('log').className = c; $('log').textContent = m; };
+const TAGS = [['NTAG213',144],['NTAG215',504],['NTAG216',888]];
+let cards = [];
+
+function unfold(t){ return t.replace(/\r\n/g,'\n').replace(/\n[ \t]/g,''); }
+
+function parseVcf(text){
+  const out = [];
+  const re = /BEGIN:VCARD[\s\S]*?END:VCARD/gi;
+  (text.match(re) || []).forEach(b => out.push(unfold(b).split('\n').map(l=>l.trimEnd()).filter(Boolean).join('\r\n')));
+  return out;
+}
+function fnOf(card){
+  const m = card.match(/^FN[^:]*:(.*)$/mi); return m ? m[1] : 'Ohne Name';
+}
+
+function fromPicker(c){
+  const esc = s => String(s||'').replace(/([,;\\])/g,'\\$1');
+  const name = (c.name && c.name[0]) || '';
+  const L = ['BEGIN:VCARD','VERSION:3.0'];
+  const parts = name.trim().split(/\s+/);
+  const last = parts.length > 1 ? parts.pop() : '';
+  L.push('N:' + esc(last) + ';' + esc(parts.join(' ')) + ';;;');
+  L.push('FN:' + esc(name));
+  (c.tel||[]).forEach(t => L.push('TEL;TYPE=CELL:' + t));
+  (c.email||[]).forEach(e => L.push('EMAIL:' + e));
+  (c.address||[]).forEach(a => L.push('ADR:;;' + [(a.addressLine||[]).join(' '), a.city, a.region, a.postalCode, a.country].map(esc).join(';')));
+  L.push('END:VCARD');
+  return L.join('\r\n');
+}
+
+function setCard(v){ $('vc').value = v; update(); }
+
+function recordBytes(v){
+  const n = new TextEncoder().encode(v).length;
+  const type = 'text/vcard'.length;
+  const rec = (n < 256 ? 3 : 6) + type + n;
+  return rec + (rec < 255 ? 2 : 4) + 1;
+}
+
+function update(){
+  const v = $('vc').value.trim();
+  const rows = $('sizes');
+  rows.innerHTML = '';
+  $('write').disabled = !v || !('NDEFReader' in window);
+  if(!v) return;
+  const b = recordBytes(v);
+  rows.insertAdjacentHTML('beforeend', `<tr><td>Benötigt etwa</td><td><b>${b} Bytes</b></td></tr>`);
+  TAGS.forEach(([n,c]) => rows.insertAdjacentHTML('beforeend',
+    `<tr><td>${n} (${c} Bytes)</td><td class="${b<=c?'ok':'bad'}">${b<=c?'passt':'zu groß'}</td></tr>`));
+}
+
+function stripPhoto(v){ return v.split(/\r?\n/).filter(l => !/^PHOTO|^LOGO/i.test(l)).join('\r\n'); }
+function slim(v){
+  const keep = /^(BEGIN|END|VERSION|N|FN|ORG|TITLE|TEL|EMAIL|ADR|URL|BDAY)\b/i;
+  return v.split(/\r?\n/).filter(l => keep.test(l)).join('\r\n');
+}
+
+$('pick').onclick = async () => {
+  if(!('contacts' in navigator)) return log('Kontaktwähler wird nicht unterstützt. Bitte .vcf Datei nutzen.', 'bad');
+  try{
+    const r = await navigator.contacts.select(['name','tel','email','address'], {multiple:false});
+    if(!r.length) return;
+    $('listWrap').style.display='none';
+    setCard(fromPicker(r[0]));
+    log('Kontakt geladen.', 'ok');
+  }catch(e){ log('Fehler: ' + e.message, 'bad'); }
+};
+
+$('vcf').onchange = async e => {
+  const f = e.target.files[0]; if(!f) return;
+  cards = parseVcf(await f.text());
+  if(!cards.length) return log('Keine vCard in der Datei gefunden.', 'bad');
+  const sel = $('list'); sel.innerHTML = '';
+  cards.forEach((c,i) => sel.add(new Option(fnOf(c), i)));
+  $('listWrap').style.display = cards.length > 1 ? 'block' : 'none';
+  setCard(cards[0]);
+  log(cards.length + ' Kontakt(e) geladen.', 'ok');
+  e.target.value = '';
+};
+$('list').onchange = e => setCard(cards[+e.target.value]);
+$('vc').oninput = update;
+$('noPhoto').onclick = () => setCard(stripPhoto($('vc').value));
+$('slim').onclick = () => setCard(slim($('vc').value));
+
+$('write').onclick = async () => {
+  if(!('NDEFReader' in window)) return log('Web NFC wird nicht unterstützt. Chrome auf Android über HTTPS nutzen.', 'bad');
+  const v = $('vc').value.trim().replace(/\r?\n/g,'\r\n');
+  try{
+    const ndef = new NDEFReader();
+    log('Tag jetzt ans Handy halten ...');
+    await ndef.write({ records: [{ recordType:'mime', mediaType:'text/vcard', data: new TextEncoder().encode(v) }] }, { overwrite:true });
+    log('Erfolgreich geschrieben.', 'ok');
+  }catch(e){
+    log('Fehler: ' + e.name + ' ' + e.message + (e.name==='NotSupportedError' ? ' (Tag zu klein oder nicht beschreibbar)' : ''), 'bad');
+  }
+};
+
+$('read').onclick = async () => {
+  if(!('NDEFReader' in window)) return log('Web NFC wird nicht unterstützt.', 'bad');
+  try{
+    const ndef = new NDEFReader();
+    await ndef.scan();
+    log('Tag ans Handy halten ...');
+    ndef.onreading = ev => {
+      const r = ev.message.records.find(x => /vcard/i.test(x.mediaType||''));
+      log(r ? new TextDecoder().decode(r.data) : 'Tag gelesen, keine vCard gefunden (' + ev.message.records.length + ' Einträge).', r?'ok':'');
+    };
+  }catch(e){ log('Fehler: ' + e.message, 'bad'); }
+};
+
+update();
+</script>
+</body>
+</html>
